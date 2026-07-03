@@ -6,10 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Backgro
 from fastapi.responses import StreamingResponse
 from taskiq import TaskiqResult
 
-from services.s3_service import S3Service
+from services import S3Service
 from tasks.broker import broker
 from tasks.video_tasks import upload_video_to_s3
-from core.dependence import get_s3_service
+from core.dependencies import get_s3_service
 
 router = APIRouter(prefix="/loader", tags=["загрузка видео"])
 
@@ -17,7 +17,7 @@ BACKGROUND_THRESHOLD = 50 * 1024 * 1024  # 50MB
 UPLOAD_DIR = Path("/tmp/video_uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 ALLOWED_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
-MAX_SIZE = 500 * 1024 * 1024  
+MAX_SIZE = 500 * 1024 * 1024
 
 
 def _validate_filename(filename: str) -> str:
@@ -48,7 +48,7 @@ async def upload_video(
     total_size = 0
     try:
         with open(temp_path, "wb") as f:
-            while chunk := await file.read(1024 * 1024):  
+            while chunk := await file.read(1024 * 1024):
                 f.write(chunk)
                 total_size += len(chunk)
                 if total_size > MAX_SIZE:
@@ -64,11 +64,14 @@ async def upload_video(
 
     if total_size < BACKGROUND_THRESHOLD:
         import asyncio
+
         loop = asyncio.get_event_loop()
         with open(temp_path, "rb") as f:
             etag = await loop.run_in_executor(
                 None,
-                lambda: s3.upload_file(object_name, f, total_size, file.content_type or "video/mp4"),
+                lambda: s3.upload_file(
+                    object_name, f, total_size, file.content_type or "video/mp4"
+                ),
             )
         temp_path.unlink()
         return {
@@ -93,6 +96,7 @@ async def upload_video(
         "status_url": f"/loader/status/{task.task_id}",
     }
 
+
 @router.get("/status/{task_id}")
 async def task_status(task_id: str):
     """
@@ -116,6 +120,7 @@ async def task_status(task_id: str):
         "status": result.return_value.get("status", "completed"),
         "result": result.return_value,
     }
+
 
 @router.get("/download/{object_name:path}")
 async def download_video(

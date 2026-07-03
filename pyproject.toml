@@ -15,4 +15,5 @@ dependencies = [
     "pydantic>=2.13.4",
     "pydantic-settings>=2.14.2",
     "sqlalchemy>=2.0.51",
+    "taskiq>=0.12.4",
 ]
