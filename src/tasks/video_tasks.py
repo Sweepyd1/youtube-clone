@@ -6,7 +6,7 @@ from pathlib import Path
 from minio.error import S3Error
 
 from tasks.broker import broker
-from services.s3_service import S3Service
+from services.s3 import S3Service
 
 logger = logging.getLogger(__name__)
 

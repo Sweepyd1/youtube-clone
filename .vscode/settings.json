@@ -1,0 +1,16 @@
+{
+    // 1. Включаем автоформатирование при сохранении
+    "editor.formatOnSave": true,
+
+    // 2. Настройки конкретно для Python файлов
+    "[python]": {
+        // 3. Указываем Black как форматтер по умолчанию
+        "editor.defaultFormatter": "ms-python.black-formatter",
+
+        // 4. Настраиваем действия при сохранении
+        "editor.codeActionsOnSave": {
+            // 5. Сортировка импортов
+            "source.organizeImports": "explicit"
+        }
+    }
+}

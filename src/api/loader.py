@@ -1,19 +1,18 @@
 import uuid
-import shutil
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, BackgroundTasks
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from taskiq import TaskiqResult
 
-from services import S3Service
+from core.dependencies import get_s3_service
+from services.s3 import S3Service
 from tasks.broker import broker
 from tasks.video_tasks import upload_video_to_s3
-from core.dependencies import get_s3_service
 
 router = APIRouter(prefix="/loader", tags=["загрузка видео"])
 
-BACKGROUND_THRESHOLD = 50 * 1024 * 1024  # 50MB
+BACKGROUND_THRESHOLD = 50 * 1024 * 1024  
 UPLOAD_DIR = Path("/tmp/video_uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 ALLOWED_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}

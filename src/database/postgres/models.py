@@ -12,24 +12,18 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 from enum import Enum
 
-import uuid
 from datetime import datetime
 from sqlalchemy import (
-    String,
-    Integer,
     BigInteger,
-    Text,
-    Boolean,
     DateTime,
     ForeignKey,
     Index,
     ARRAY,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.dialects.postgresql import UUID
 
-from app.base import Base
-from app.database.postgres.mixins import TimestampMixin, SoftDeleteMixin
+
+from .db_manager import Base
+from .mixins import TimestampMixin, SoftDeleteMixin
 
 
 class UserRole(str, Enum):
@@ -38,6 +32,26 @@ class UserRole(str, Enum):
     MODERATOR = "moderator"
     ADMIN = "admin"
 
+class VideoStatus(str):
+    UPLOADED = "uploaded"
+    PROCESSING = "processing"
+    PROCESSED = "processed"
+    PUBLISHED = "published"
+    PRIVATE = "private"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+
+class VideoVisibility(str):
+    PUBLIC = "public"
+    UNLISTED = "unlisted"
+    PRIVATE = "private"
+
+class NotificationType(str):
+    NEW_VIDEO = "new_video"  
+    COMMENT_REPLY = "comment_reply" 
+    LIKE = "like"  
+    MENTION = "mention"  
+    SYSTEM = "system" 
 
 class User(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "users"
@@ -78,23 +92,6 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
 
     def __repr__(self) -> str:
         return f"<User {self.display_name} ({self.email})>"
-
-
-class VideoStatus(str):
-    UPLOADED = "uploaded"
-    PROCESSING = "processing"
-    PROCESSED = "processed"
-    PUBLISHED = "published"
-    PRIVATE = "private"
-    BLOCKED = "blocked"
-    FAILED = "failed"
-
-
-class VideoVisibility(str):
-    PUBLIC = "public"
-    UNLISTED = "unlisted"
-    PRIVATE = "private"
-
 
 class Video(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "videos"
@@ -157,15 +154,12 @@ class Video(Base, TimestampMixin, SoftDeleteMixin):
     processing_tasks: Mapped[list["VideoProcessingTask"]] = relationship(
         back_populates="video"
     )
-
-    # Индексы для поиска и фильтрации
     __table_args__ = (
         Index("ix_videos_owner_published", "owner_id", "published_at"),
         Index("ix_videos_status_published", "status", "published_at"),
         Index("ix_videos_category_published", "category", "published_at"),
         Index("ix_videos_view_count", "view_count"),
-        # GIN индекс для полнотекстового поиска по title
-        # (в продакшене лучше использовать PostgreSQL Full Text Search)
+
         Index("ix_videos_title_trgm", "title", postgresql_using="gin"),
     )
 
@@ -186,7 +180,6 @@ class Subscription(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
 
-    # Тип уведомления при подписке
     notification_level: Mapped[str] = mapped_column(
         String(20), default="all", nullable=False, comment="all | personal | none"
     )
@@ -195,7 +188,6 @@ class Subscription(Base):
         DateTime(timezone=True), server_default=func.now()
     )
 
-    # Связи
     subscriber: Mapped["User"] = relationship(
         foreign_keys=[subscriber_id], back_populates="subscriptions_to"
     )
@@ -223,15 +215,12 @@ class Like(Base, TimestampMixin):
     video_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False
     )
-    # "like" или "dislike"
     reaction_type: Mapped[str] = mapped_column(String(10), nullable=False)
 
-    # Связи
     user: Mapped["User"] = relationship(back_populates="likes")
     video: Mapped["Video"] = relationship(back_populates="likes")
 
     __table_args__ = (
-        # Один юзер может оставить только одну реакцию на видео
         UniqueConstraint("user_id", "video_id", name="uq_user_video_reaction"),
     )
 
@@ -252,7 +241,6 @@ class Playlist(Base, TimestampMixin):
     )
     video_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
-    # Связи
     owner: Mapped["User"] = relationship(back_populates="playlists")
     items: Mapped[list["PlaylistVideo"]] = relationship(
         back_populates="playlist", order_by="PlaylistVideo.position"
@@ -275,10 +263,8 @@ class PlaylistVideo(Base):
     )
     position: Mapped[int] = mapped_column(Integer, nullable=False)
 
-    # Когда добавлено
-    added_at = mapped_column(default=func.now(), nullable=False)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
-    # Связи
     playlist: Mapped["Playlist"] = relationship(back_populates="items")
     video: Mapped["Video"] = relationship(back_populates="playlist_items")
 
@@ -300,10 +286,7 @@ class WatchLater(Base):
     video_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False
     )
-    added_at = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-    # Позиция видео в очереди (для drag-and-drop переупорядочивания)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     user: Mapped["User"] = relationship(back_populates="watch_later")
@@ -328,32 +311,20 @@ class VideoProcessingTask(Base, TimestampMixin):
         UUID(as_uuid=True), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False
     )
 
-    # Тип задачи: "transcode_360", "transcode_720", "transcode_1080",
-    #              "generate_hls", "generate_thumbnails", "extract_metadata"
+
     task_type: Mapped[str] = mapped_column(String(50), nullable=False)
 
-    # Статус: "pending", "running", "completed", "failed", "retrying"
+
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
 
     progress_percent: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
-    # TaskIQ task id для возможности отмены
     taskiq_task_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
-    # Ошибка, если failed
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     video: Mapped["Video"] = relationship(back_populates="processing_tasks")
-
-
-class NotificationType(str):
-    NEW_VIDEO = "new_video"  # Подписка выложила видео
-    COMMENT_REPLY = "comment_reply"  # Ответ на комментарий
-    LIKE = "like"  # Лайк на видео
-    MENTION = "mention"  # Упоминание в комментарии
-    SYSTEM = "system"  # Системное (бан, верификация)
-
 
 class Notification(Base):
     __tablename__ = "notifications"
@@ -369,20 +340,15 @@ class Notification(Base):
     )
     type: Mapped[str] = mapped_column(String(30), nullable=False)
 
-    # Контент
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    # Ссылка куда ведёт (например "/watch?v=xxx")
     link: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
-    # Прочитано?
     is_read: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, index=True
     )
 
-    created_at = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="notifications")
