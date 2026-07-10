@@ -1,199 +1,238 @@
-import datetime
+import logging
+from typing import List, Dict, Any, Optional
+from contextlib import asynccontextmanager
 import clickhouse_connect
-from typing import List, Dict, Any
-import logging
-
-logger = logging.getLogger(__name__)
-
-class ClickHouseClient:
-    def __init__(self, host: str, port: int, user: str, password: str):
-        self.client = clickhouse_connect.get_client(
-            host=host,
-            port=port,
-            username=user,
-            password=password
-        )
-        
-    def create_database_and_table(self, database: str):
-        """Создает базу данных и таблицу для логов"""
-        try:
-            
-            self.client.command(f"CREATE DATABASE IF NOT EXISTS {database}")
-            logger.info(f"Database {database} verified")
-            
-            query = f"""
-            CREATE TABLE IF NOT EXISTS {database}.request_logs (
-                request_id String,
-                method String,
-                path String,
-                query_params String,
-                status_code UInt16,
-                elapsed_time Float64,
-                client_ip String,
-                user_agent String,
-                timestamp DateTime
-            ) ENGINE = MergeTree()
-            ORDER BY (timestamp, request_id)
-            """
-            self.client.command(query)
-            logger.info(f"Table {database}.request_logs created/verified")
-        except Exception as e:
-            logger.error(f"Error setting up ClickHouse: {e}")
-            raise
-            
-    def insert_batch(self, database: str, logs: List[Dict[str, Any]]):
-        """Вставляет батч логов в ClickHouse"""
-        if not logs:
-            return
-            
-        columns = [
-            'request_id', 'method', 'path', 'query_params', 
-            'status_code', 'elapsed_time', 'client_ip', 'user_agent', 'timestamp'
-        ]
-        
-        data = []
-        for log in logs:
-            ts = log.get('timestamp')
-            
-            if isinstance(ts, (int, float)):
-                ts = datetime.datetime.utcfromtimestamp(ts)
-            elif isinstance(ts, str):
-                try:
-                    ts = datetime.datetime.fromisoformat(ts)
-                except:
-                    ts = datetime.datetime.utcnow()
-            
-            row = (
-                log.get('request_id', ''),
-                log.get('method', ''),
-                log.get('path', ''),
-                str(log.get('query_params', {})),
-                log.get('status_code', 0),
-                log.get('elapsed_time', 0.0),
-                log.get('client_ip', ''),
-                log.get('user_agent', ''),
-                ts 
-            )
-            data.append(row)
-        
-        self.client.insert(
-            f'{database}.request_logs',
-            data,
-            column_names=columns
-        )
-        logger.info(f"Inserted {len(data)} logs to ClickHouse")
-        
-    def close(self):
-        self.client.close()
-
-import asyncio
-import json
-import logging
-from typing import List, Dict, Any
-import aio_pika
-from aio_pika import Message
 from datetime import datetime
 
-from config import settings
-from clickhouse_client import ClickHouseClient
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
-class AnalyticsWorker:
-    def __init__(self):
-        self.clickhouse = ClickHouseClient(
-            host=settings.CLICKHOUSE_HOST,
-            port=settings.CLICKHOUSE_PORT,
-            user=settings.CLICKHOUSE_USER,
-            password=settings.CLICKHOUSE_PASSWORD
-        )
-        self.batch: List[Dict[str, Any]] = []
-        self.last_flush_time = asyncio.get_event_loop().time()
-        
-    async def initialize(self):
-        """Инициализация сервиса"""
-        self.clickhouse.create_database_and_table(settings.CLICKHOUSE_DATABASE)
-        logger.info("Analytics service initialized")
-        
-    async def flush_batch(self):
-        """Отправляет накопленные логи в ClickHouse"""
-        if self.batch:
-            try:
-                self.clickhouse.insert_batch(settings.CLICKHOUSE_DATABASE, self.batch)
-                self.batch.clear()
-                self.last_flush_time = asyncio.get_event_loop().time()
-            except Exception as e:
-                logger.error(f"Failed to flush batch to ClickHouse: {e}")
-                
-    async def process_message(self, message: aio_pika.IncomingMessage):
-        """Обрабатывает одно сообщение из очереди"""
-        async with message.process():
-            try:
-                log_data = json.loads(message.body.decode('utf-8'))
-                
-                self.batch.append(log_data)
-                
-                if len(self.batch) >= settings.BATCH_SIZE:
-                    await self.flush_batch()
-                    
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to decode message: {e}")
-            except Exception as e:
-                logger.error(f"Error processing message: {e}")
-                
-    async def batch_timeout_checker(self):
-        """Проверяет таймаут батча и отправляет его если нужно"""
-        while True:
-            await asyncio.sleep(1)  
-            current_time = asyncio.get_event_loop().time()
-            
-            if self.batch and (current_time - self.last_flush_time) >= settings.BATCH_TIMEOUT:
-                await self.flush_batch()
-                
-    async def run(self):
-        """Основной цикл работы воркера"""
-        await self.initialize()
-        
 
-        connection = await aio_pika.connect_robust(settings.RABBITMQ_URL)
-        async with connection:
-            channel = await connection.channel()
-            
- 
-            queue = await channel.declare_queue(
-                settings.QUEUE_NAME,
-                durable=True
+class ClickHouseClient:
+    """Клиент для работы с ClickHouse - аналитика просмотров, лайков, активности."""
+    
+    def __init__(self, host: str, port: int, user: str, password: str, database: str = "analytics"):
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.database = database
+        self.client: Optional[clickhouse_connect.driver.client.Client] = None
+        
+    def connect(self):
+        """Установка соединения с ClickHouse."""
+        try:
+            self.client = clickhouse_connect.get_client(
+                host=self.host,
+                port=self.port,
+                username=self.user,
+                password=self.password,
+                database=self.database
             )
+            logger.info("Connected to ClickHouse")
+        except Exception as e:
+            logger.error(f"Failed to connect to ClickHouse: {e}")
+            raise
+    
+    def create_database_and_tables(self):
+        """Создает базу данных и таблицы для аналитики."""
+        if not self.client:
+            self.connect()
             
-            timeout_task = asyncio.create_task(self.batch_timeout_checker())
+        try:
+            # Создаем базу данных
+            self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database}")
+            logger.info(f"Database {self.database} verified")
             
-            logger.info(f"Started consuming from queue: {settings.QUEUE_NAME}")
+            # Таблица для логов просмотров видео
+            video_views_query = f"""
+            CREATE TABLE IF NOT EXISTS {self.database}.video_views (
+                event_id UUID DEFAULT generateUUIDv4(),
+                video_id UUID,
+                user_id Nullable(UUID),
+                session_id String,
+                watched_seconds UInt32,
+                total_duration UInt32,
+                device_type String,
+                country String,
+                timestamp DateTime DEFAULT now()
+            ) ENGINE = MergeTree()
+            ORDER BY (timestamp, video_id)
+            """
+            self.client.command(video_views_query)
+            logger.info("Table video_views created/verified")
             
-            await queue.consume(self.process_message)
+            # Таблица для логов действий (лайки, дизлайки, подписки)
+            user_actions_query = f"""
+            CREATE TABLE IF NOT EXISTS {self.database}.user_actions (
+                event_id UUID DEFAULT generateUUIDv4(),
+                user_id UUID,
+                video_id Nullable(UUID),
+                action_type String,  -- like, dislike, subscribe, unsubscribe, comment
+                target_id Nullable(UUID),  -- id комментария или другого объекта
+                timestamp DateTime DEFAULT now()
+            ) ENGINE = MergeTree()
+            ORDER BY (timestamp, user_id, action_type)
+            """
+            self.client.command(user_actions_query)
+            logger.info("Table user_actions created/verified")
             
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
- 
-                await self.flush_batch()
-                timeout_task.cancel()
-                
-    def shutdown(self):
-        """Корректное завершение работы"""
-        self.clickhouse.close()
+            # Таблица для поисковых запросов
+            search_queries_query = f"""
+            CREATE TABLE IF NOT EXISTS {self.database}.search_queries (
+                query_id UUID DEFAULT generateUUIDv4(),
+                user_id Nullable(UUID),
+                query_text String,
+                results_count UInt32,
+                clicked_video_id Nullable(UUID),
+                timestamp DateTime DEFAULT now()
+            ) ENGINE = MergeTree()
+            ORDER BY (timestamp, query_text)
+            """
+            self.client.command(search_queries_query)
+            logger.info("Table search_queries created/verified")
+            
+            # Materialized View для статистики видео
+            video_stats_query = f"""
+            CREATE MATERIALIZED VIEW IF NOT EXISTS {self.database}.video_stats_daily
+            ENGINE = SummingMergeTree()
+            ORDER BY (video_id, date)
+            AS SELECT 
+                video_id,
+                toDate(timestamp) as date,
+                count() as views,
+                sum(watched_seconds) as total_watched_seconds,
+                uniq(user_id) as unique_viewers
+            FROM {self.database}.video_views
+            GROUP BY video_id, date
+            """
+            self.client.command(video_stats_query)
+            logger.info("Materialized view video_stats_daily created/verified")
+            
+        except Exception as e:
+            logger.error(f"Error setting up ClickHouse tables: {e}")
+            raise
+    
+    def record_video_view(self, video_id: str, user_id: Optional[str], 
+                         watched_seconds: int, total_duration: int,
+                         session_id: str, device_type: str = "web", country: str = "unknown"):
+        """Записывает событие просмотра видео."""
+        if not self.client:
+            self.connect()
+            
+        query = f"""
+        INSERT INTO {self.database}.video_views 
+        (video_id, user_id, session_id, watched_seconds, total_duration, device_type, country)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """
+        self.client.command(query, (video_id, user_id, session_id, watched_seconds, 
+                                    total_duration, device_type, country))
+    
+    def record_user_action(self, user_id: str, action_type: str, 
+                          video_id: Optional[str] = None, 
+                          target_id: Optional[str] = None):
+        """Записывает действие пользователя (лайк, дизлайк, подписка)."""
+        if not self.client:
+            self.connect()
+            
+        query = f"""
+        INSERT INTO {self.database}.user_actions 
+        (user_id, video_id, action_type, target_id)
+        VALUES (%s, %s, %s, %s)
+        """
+        self.client.command(query, (user_id, video_id, action_type, target_id))
+    
+    def record_search_query(self, query_text: str, results_count: int,
+                           user_id: Optional[str] = None,
+                           clicked_video_id: Optional[str] = None):
+        """Записывает поисковый запрос."""
+        if not self.client:
+            self.connect()
+            
+        query = f"""
+        INSERT INTO {self.database}.search_queries 
+        (user_id, query_text, results_count, clicked_video_id)
+        VALUES (%s, %s, %s, %s)
+        """
+        self.client.command(query, (user_id, query_text, results_count, clicked_video_id))
+    
+    def get_video_stats(self, video_id: str, days: int = 7) -> Dict[str, Any]:
+        """Получает статистику просмотров видео за период."""
+        if not self.client:
+            self.connect()
+            
+        query = f"""
+        SELECT 
+            sum(views) as total_views,
+            sum(total_watched_seconds) as total_watched_seconds,
+            sum(unique_viewers) as unique_viewers,
+            avg(total_watched_seconds / nullif(views, 0)) as avg_watch_time
+        FROM {self.database}.video_stats_daily
+        WHERE video_id = %s AND date >= today() - %s
+        """
+        result = self.client.query(query, (video_id, days))
+        
+        if result.result_rows:
+            row = result.result_rows[0]
+            return {
+                "total_views": row[0] or 0,
+                "total_watched_seconds": row[1] or 0,
+                "unique_viewers": row[2] or 0,
+                "avg_watch_time": float(row[3]) if row[3] else 0.0
+            }
+        return {"total_views": 0, "total_watched_seconds": 0, "unique_viewers": 0, "avg_watch_time": 0.0}
+    
+    def get_trending_videos(self, limit: int = 10, hours: int = 24) -> List[Dict[str, Any]]:
+        """Получает трендовые видео за период."""
+        if not self.client:
+            self.connect()
+            
+        query = f"""
+        SELECT 
+            video_id,
+            sum(views) as views,
+            sum(unique_viewers) as unique_viewers,
+            sum(total_watched_seconds) as watch_time
+        FROM {self.database}.video_stats_daily
+        WHERE date >= today() - %s
+        GROUP BY video_id
+        ORDER BY views DESC, unique_viewers DESC
+        LIMIT %s
+        """
+        result = self.client.query(query, (hours // 24 + 1, limit))
+        
+        return [
+            {
+                "video_id": str(row[0]),
+                "views": row[1],
+                "unique_viewers": row[2],
+                "watch_time": row[3]
+            }
+            for row in result.result_rows
+        ]
+    
+    def close(self):
+        """Закрывает соединение с ClickHouse."""
+        if self.client:
+            self.client.close()
+            logger.info("ClickHouse connection closed")
 
-async def main():
-    worker = AnalyticsWorker()
-    try:
-        await worker.run()
-    except KeyboardInterrupt:
-        logger.info("Shutting down analytics service...")
-    finally:
-        worker.shutdown()
 
-if __name__ == "__main__":
-    asyncio.run(main())
+# Singleton instance
+_clickhouse_client: Optional[ClickHouseClient] = None
+
+
+def get_clickhouse_client() -> ClickHouseClient:
+    """Получает singleton экземпляр ClickHouse клиента."""
+    global _clickhouse_client
+    if _clickhouse_client is None:
+        from config import settings
+        _clickhouse_client = ClickHouseClient(
+            host=settings.clickhouse.HOST,
+            port=settings.clickhouse.HTTP_PORT,
+            user=settings.clickhouse.USER,
+            password=settings.clickhouse.PASSWORD,
+            database=settings.clickhouse.DB
+        )
+        _clickhouse_client.connect()
+        _clickhouse_client.create_database_and_tables()
+    return _clickhouse_client
